@@ -10,5 +10,7 @@ pub mod overlay;
 pub mod render;
 pub mod settings;
 pub mod settings_window;
+pub mod sounds;
 pub mod state;
 pub mod tray;
+pub mod update;

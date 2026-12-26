@@ -1,8 +1,9 @@
 //! The settings window. It runs on its own thread, and exists only while it's open.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,10 +23,12 @@ use crate::detector::{Calibration, HIGHEST_LIMIT_DB, LOWEST_LIMIT_DB, SILENCE_DB
 use crate::monitors::{self, Monitor};
 use crate::settings::{LINGER_SECONDS, Limit, Settings};
 use crate::state::{MicStatus, Shared};
-use crate::{autostart, icon, mic};
+use crate::update::{self, UpdateStatus};
+use crate::{autostart, chime, icon, mic, sounds};
 
 const TITLE: &str = "STFU settings";
-const SIZE: [f32; 2] = [440.0, 570.0];
+const SIZE: [f32; 2] = [440.0, 660.0];
+const BUILT_IN_SOUND: &str = "Falling notes";
 const SAMPLE_TEXT: &str = "\u{201c}I think we should go around the left side this time. Last round \
     they were waiting for us by the door, so follow me and stay close.\u{201d}";
 
@@ -44,6 +47,7 @@ impl SettingsWindow {
     pub fn new(
         shared: Shared,
         microphone: Option<Sender<mic::Command>>,
+        updates: Sender<()>,
         notifier: Notifier,
     ) -> Self {
         let (open, requests) = mpsc::channel();
@@ -53,7 +57,12 @@ impl SettingsWindow {
         thread::spawn(move || {
             while requests.recv().is_ok() {
                 shared.lock().settings_open = true;
-                let screen = Screen::new(shared.clone(), microphone.clone(), notifier);
+                let screen = Screen::new(
+                    shared.clone(),
+                    microphone.clone(),
+                    updates.clone(),
+                    notifier,
+                );
                 screen.microphone_changed();
                 let result = show(screen);
                 {
@@ -130,6 +139,7 @@ fn show(screen: Screen) -> eframe::Result {
 struct Screen {
     shared: Shared,
     microphone: Option<Sender<mic::Command>>,
+    updates: Sender<()>,
     notifier: Notifier,
     /// The settings as last written to the file.
     saved: Settings,
@@ -137,24 +147,45 @@ struct Screen {
     meter_db: f32,
     monitors: Vec<Monitor>,
     monitors_checked: Instant,
+    sounds_folder: PathBuf,
+    sounds: Vec<String>,
+    /// Set while a file is being picked, and until it has been copied.
+    adding_sound: Option<Receiver<Added>>,
+    sound_problem: Option<String>,
     autostart: bool,
     autostart_problem: Option<String>,
     calibrating_since: Option<Instant>,
     mic_too_hot: bool,
 }
 
+/// The new sound's name, or `None` if no file was picked.
+type Added = Result<Option<String>, String>;
+
 impl Screen {
-    fn new(shared: Shared, microphone: Option<Sender<mic::Command>>, notifier: Notifier) -> Self {
-        let saved = shared.lock().settings.clone();
+    fn new(
+        shared: Shared,
+        microphone: Option<Sender<mic::Command>>,
+        updates: Sender<()>,
+        notifier: Notifier,
+    ) -> Self {
+        let (saved, sounds_folder) = {
+            let state = shared.lock();
+            (state.settings.clone(), sounds::folder(&state.file))
+        };
         Self {
             shared,
             microphone,
+            updates,
             notifier,
             saved,
             save_problem: None,
             meter_db: SILENCE_DB,
             monitors: monitors::list(),
             monitors_checked: Instant::now(),
+            sounds: sounds::list(&sounds_folder),
+            sounds_folder,
+            adding_sound: None,
+            sound_problem: None,
             autostart: autostart::is_on(),
             autostart_problem: None,
             calibrating_since: None,
@@ -398,7 +429,7 @@ impl Screen {
         });
     }
 
-    fn choose_warning(&mut self, ui: &mut Ui) {
+    fn choose_warning(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         if self.monitors_checked.elapsed() > Duration::from_secs(2) {
             self.monitors = monitors::list();
             self.monitors_checked = Instant::now();
@@ -463,6 +494,7 @@ impl Screen {
                 }
             });
         });
+        self.choose_sound(ui, frame, &mut settings);
         if !hidden_from_streams {
             ui.weak("This version of Windows can't hide the warning from streams.");
         }
@@ -471,6 +503,103 @@ impl Screen {
         state.settings.monitor = settings.monitor;
         state.settings.linger_seconds = settings.linger_seconds;
         state.settings.chime = settings.chime;
+        state.settings.chime_sound = settings.chime_sound;
+        state.settings.chime_volume = settings.chime_volume;
+    }
+
+    fn choose_sound(&mut self, ui: &mut Ui, frame: &eframe::Frame, settings: &mut Settings) {
+        match self.adding_sound.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => {}
+            Some(answer) => {
+                self.adding_sound = None;
+                // No answer at all means the file was too broken to survive reading.
+                match answer.unwrap_or_else(|_| Err(sounds::UNREADABLE.into())) {
+                    Ok(None) => {}
+                    Ok(Some(name)) => {
+                        settings.chime = true;
+                        settings.chime_sound = Some(name);
+                        self.sounds = sounds::list(&self.sounds_folder);
+                        chime::play(settings, &self.sounds_folder);
+                    }
+                    Err(problem) => self.sound_problem = Some(problem),
+                }
+            }
+        }
+
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(settings.chime, |ui| {
+                let shown = settings.chime_sound.as_deref().unwrap_or(BUILT_IN_SOUND);
+                ComboBox::from_id_salt("sound")
+                    .width(190.0)
+                    .truncate()
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut settings.chime_sound, None, BUILT_IN_SOUND);
+                        for name in &self.sounds {
+                            let sound = Some(name.clone());
+                            ui.selectable_value(&mut settings.chime_sound, sound, name);
+                        }
+                    });
+            });
+            let hint = format!(
+                "Pick an MP3, WAV or other sound file. Only its first {} seconds are used.",
+                sounds::LONGEST_SECONDS
+            );
+            let ready = self.adding_sound.is_none();
+            if ui
+                .add_enabled(ready, Button::new("Add your own..."))
+                .on_hover_text(hint)
+                .clicked()
+            {
+                self.add_sound(frame);
+            }
+            if let Some(name) = settings.chime_sound.clone()
+                && ui
+                    .button("Remove")
+                    .on_hover_text("Takes it out of STFU. Your own file stays where it is.")
+                    .clicked()
+            {
+                self.sound_problem = sounds::remove(&self.sounds_folder, &name).err();
+                self.sounds = sounds::list(&self.sounds_folder);
+                settings.chime_sound = None;
+            }
+        });
+        ui.add_enabled_ui(settings.chime, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Volume");
+                ui.spacing_mut().slider_width = 130.0;
+                let mut percent = settings.chime_volume * 100.0;
+                let slider = Slider::new(&mut percent, 0.0..=100.0)
+                    .step_by(5.0)
+                    .fixed_decimals(0)
+                    .suffix("%");
+                if ui.add(slider).changed() {
+                    settings.chime_volume = percent / 100.0;
+                }
+                if ui.button("Play").clicked() {
+                    chime::play(settings, &self.sounds_folder);
+                }
+            });
+        });
+        if let Some(problem) = &self.sound_problem {
+            ui.colored_label(RED, problem);
+        }
+    }
+
+    /// Asks for a file without freezing the window meanwhile.
+    fn add_sound(&mut self, frame: &eframe::Frame) {
+        self.sound_problem = None;
+        let dialog = rfd::FileDialog::new()
+            .set_title("Choose a sound")
+            .add_filter("Sounds", &sounds::EXTENSIONS)
+            .set_parent(frame);
+        let folder = self.sounds_folder.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.adding_sound = Some(receiver);
+        thread::spawn(move || {
+            let added = dialog.pick_file().map(|file| sounds::add(&folder, &file));
+            let _ = sender.send(added.transpose());
+        });
     }
 
     fn choose_autostart(&mut self, ui: &mut Ui) {
@@ -485,10 +614,59 @@ impl Screen {
             ui.colored_label(RED, format!("Windows didn't allow that. {problem}"));
         }
     }
+
+    fn choose_updates(&mut self, ui: &mut Ui) {
+        let (mut automatic, status) = {
+            let state = self.shared.lock();
+            (state.settings.update_automatically, state.update.clone())
+        };
+        if ui
+            .checkbox(&mut automatic, "Update automatically")
+            .changed()
+        {
+            self.shared.lock().settings.update_automatically = automatic;
+            if automatic {
+                let _ = self.updates.send(());
+            }
+        }
+        let current = update::CURRENT;
+        ui.horizontal_wrapped(|ui| {
+            match &status {
+                UpdateStatus::NotChecked => ui.weak(format!("Version {current}.")),
+                UpdateStatus::Checking => {
+                    ui.weak(format!("Version {current}. Looking for a newer one..."))
+                }
+                UpdateStatus::Downloading(new) => ui.weak(format!("Downloading version {new}...")),
+                UpdateStatus::UpToDate => {
+                    ui.weak(format!("Version {current}. You have the latest."))
+                }
+                UpdateStatus::Installed(new) => {
+                    ui.label(format!("Version {new} starts when you close this window."))
+                }
+                UpdateStatus::Restarting => ui.weak("Restarting..."),
+                UpdateStatus::Failed(why) => {
+                    ui.colored_label(AMBER, format!("Couldn't update. {why}"))
+                }
+            };
+            match status {
+                UpdateStatus::NotChecked | UpdateStatus::UpToDate | UpdateStatus::Failed(_) => {
+                    if ui.button("Check now").clicked() {
+                        let _ = self.updates.send(());
+                    }
+                }
+                UpdateStatus::Installed(_) => {
+                    if ui.button("Restart now").clicked() {
+                        self.notifier.send(Message::Restart);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
 }
 
 impl eframe::App for Screen {
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         CentralPanel::default().show(ui, |ui| {
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
@@ -504,10 +682,11 @@ impl eframe::App for Screen {
                 }
 
                 section(ui, "Warning");
-                self.choose_warning(ui);
+                self.choose_warning(ui, frame);
 
                 section(ui, "General");
                 self.choose_autostart(ui);
+                self.choose_updates(ui);
                 if let Some(problem) = &self.save_problem {
                     ui.colored_label(RED, format!("Your settings couldn't be saved. {problem}"));
                 }

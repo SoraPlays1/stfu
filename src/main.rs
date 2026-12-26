@@ -10,9 +10,14 @@ fn main() {
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some(stfu::autostart::QUIET_ARGUMENT) => options.quiet = true,
+            Some(stfu::update::TAKE_OVER_ARGUMENT) => options.take_over = true,
+            Some(stfu::update::PAUSED_ARGUMENT) => options.paused = true,
             Some("--capturable") => options.capturable = true,
             Some("--settings-file") => options.file = arguments.next().map(Into::into),
             Some("--simulate") => options.simulate = arguments.next().map(Into::into),
+            Some("--updates-from") => {
+                options.updates_from = arguments.next().and_then(|a| a.into_string().ok());
+            }
             _ => {}
         }
     }

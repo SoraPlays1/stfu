@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use crate::detector::{Calibration, SILENCE_DB};
 use crate::settings::{Mic, Settings};
+use crate::update::UpdateStatus;
 
 #[derive(Clone)]
 pub struct Shared(Arc<Mutex<State>>);
@@ -24,6 +25,7 @@ pub struct State {
     pub calibration: Option<Calibration>,
     pub settings_open: bool,
     pub hidden_from_streams: bool,
+    pub update: UpdateStatus,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +55,7 @@ impl Shared {
             calibration: None,
             settings_open: false,
             hidden_from_streams: true,
+            update: UpdateStatus::NotChecked,
         })))
     }
 

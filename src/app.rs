@@ -4,10 +4,11 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -29,13 +30,16 @@ use crate::settings::Settings;
 use crate::settings_window::SettingsWindow;
 use crate::state::Shared;
 use crate::tray::{Action, Tray};
-use crate::{autostart, chime, mic, monitors, settings};
+use crate::update::{self, UpdateStatus};
+use crate::{autostart, chime, mic, monitors, settings, sounds};
 
 const CLASS: PCWSTR = w!("STFU.Overlay");
 const FADE_TIMER: usize = 1;
 const FADE_STEP_MS: u32 = 15;
-const TRAY_TIMER: usize = 2;
-const TRAY_STEP_MS: u32 = 1000;
+const TICK_TIMER: usize = 2;
+const TICK_MS: u32 = 1000;
+/// How long a new version waits for the old one to close.
+const TAKE_OVER_WITHIN: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct Options {
@@ -47,6 +51,11 @@ pub struct Options {
     pub simulate: Option<PathBuf>,
     /// Let screenshots show the Warning.
     pub capturable: bool,
+    /// Look for updates at this address instead of the usual one.
+    pub updates_from: Option<String>,
+    /// This is a new version, started by the old one.
+    pub take_over: bool,
+    pub paused: bool,
 }
 
 /// Sends messages to the main thread from any other.
@@ -63,16 +72,19 @@ pub enum Message {
     Changed,
     OpenSettings,
     TogglePause,
+    /// Switches to the version that was just installed.
+    Restart,
     Quit,
 }
 
 impl Message {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::TooLoud,
         Self::Preview,
         Self::Changed,
         Self::OpenSettings,
         Self::TogglePause,
+        Self::Restart,
         Self::Quit,
     ];
 }
@@ -106,7 +118,12 @@ pub fn run(options: Options) -> Result<(), String> {
         // Without this, Windows would blur the Warning on scaled monitors.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let Some(_only_one) = claim_only_instance() else {
+    let patience = if options.take_over {
+        TAKE_OVER_WITHIN
+    } else {
+        Duration::ZERO
+    };
+    let Some(_only_one) = claim_only_instance(patience) else {
         open_settings_of_running_instance();
         return Ok(());
     };
@@ -114,6 +131,7 @@ pub fn run(options: Options) -> Result<(), String> {
 
     let file = options.file.unwrap_or_else(settings::default_file);
     let shared = Shared::new(Settings::load(&file), file);
+    shared.lock().paused = options.paused;
     let window = create_window().map_err(|e| e.message())?;
     if !options.capturable {
         let hidden = unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) };
@@ -141,7 +159,12 @@ pub fn run(options: Options) -> Result<(), String> {
         overlay: Overlay::new(window),
         fade: Fade::new(Instant::now()),
         tray,
-        settings_window: SettingsWindow::new(shared.clone(), microphone.clone(), notifier),
+        settings_window: SettingsWindow::new(
+            shared.clone(),
+            microphone.clone(),
+            update::start(shared.clone(), options.updates_from, options.take_over),
+            notifier,
+        ),
         microphone,
         shared,
     };
@@ -152,7 +175,7 @@ pub fn run(options: Options) -> Result<(), String> {
     APP.set(Some(app));
 
     unsafe {
-        SetTimer(Some(window), TRAY_TIMER, TRAY_STEP_MS, None);
+        SetTimer(Some(window), TICK_TIMER, TICK_MS, None);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&message);
@@ -186,22 +209,51 @@ impl App {
                 }
                 self.refresh();
             }
+            Message::Restart => self.restart(false),
             Message::Quit => unsafe { PostQuitMessage(0) },
         }
     }
 
     fn warn(&mut self) {
-        let (linger, chime) = {
-            let state = self.shared.lock();
-            (state.settings.linger(), state.settings.chime)
-        };
+        let linger = self.shared.lock().settings.linger();
         if self.fade.show(Instant::now(), linger) {
             self.prepare_overlay();
-            if chime {
-                chime::play();
-            }
             unsafe { SetTimer(Some(self.window), FADE_TIMER, FADE_STEP_MS, None) };
+            let (settings, file) = {
+                let state = self.shared.lock();
+                (state.settings.clone(), state.file.clone())
+            };
+            if settings.chime {
+                chime::play(&settings, &sounds::folder(&file));
+            }
         }
+    }
+
+    /// Runs every second.
+    fn tick(&mut self) {
+        let settings_open = {
+            let state = self.shared.lock();
+            self.tray.show(&state);
+            state.settings_open
+        };
+        if !settings_open && self.fade.is_hidden() {
+            self.restart(true);
+        }
+    }
+
+    /// Switches to the new version, if there is one.
+    fn restart(&mut self, quiet: bool) {
+        let mut state = self.shared.lock();
+        if !matches!(state.update, UpdateStatus::Installed(_)) {
+            return;
+        }
+        state.update = match update::start_new_version(quiet, state.paused) {
+            Ok(()) => {
+                unsafe { PostQuitMessage(0) };
+                UpdateStatus::Restarting
+            }
+            Err(problem) => UpdateStatus::Failed(problem),
+        };
     }
 
     fn step_fade(&mut self) {
@@ -250,7 +302,7 @@ extern "system" fn on_message(window: HWND, id: u32, w: WPARAM, l: LPARAM) -> LR
             match message {
                 Some(message) => app.handle(message),
                 None if w.0 == FADE_TIMER => app.step_fade(),
-                None => app.tray.show(&app.shared.lock()),
+                None => app.tick(),
             }
         }
     });
@@ -296,11 +348,23 @@ fn create_window() -> windows::core::Result<HWND> {
 }
 
 /// Holds the name that marks STFU as running, or `None` if another copy has it.
-fn claim_only_instance() -> Option<HANDLE> {
-    unsafe {
-        let mutex = CreateMutexW(None, false, w!("STFU.OnlyInstance"));
-        let taken = GetLastError() == ERROR_ALREADY_EXISTS;
-        mutex.ok().filter(|_| !taken)
+fn claim_only_instance(patience: Duration) -> Option<HANDLE> {
+    let since = Instant::now();
+    loop {
+        unsafe {
+            let mutex = CreateMutexW(None, false, w!("STFU.OnlyInstance"));
+            let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+            let mutex = mutex.ok()?;
+            if !taken {
+                return Some(mutex);
+            }
+            // Holding on to it would keep the name taken after the other copy has gone.
+            let _ = CloseHandle(mutex);
+        }
+        if since.elapsed() >= patience {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

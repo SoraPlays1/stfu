@@ -51,5 +51,5 @@ How long the Warning stays after the Talker stops being Too Loud.
 _Avoid_: Cooldown, timeout, delay
 
 **Chime**:
-The optional sound played once when a Warning appears.
+The optional sound played once when a Warning appears. It is either the built-in one or a sound the Talker added.
 _Avoid_: Alarm, beep

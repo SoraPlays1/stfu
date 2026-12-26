@@ -1,6 +1,6 @@
 [package]
 name = "stfu"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Tells you when you're being too loud"
 
@@ -10,15 +10,20 @@ cpal = "0.18.2"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 epaint_default_fonts = "0.38"
 hound = "3.5"
+rfd = { version = "0.18", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+symphonia = { version = "0.6", default-features = false, features = ["aac", "adpcm", "alac", "ape", "flac", "id3v1", "id3v2", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 tray-icon = { version = "0.29", default-features = false }
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 windows = { version = "0.62.2", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
@@ -38,3 +43,5 @@ debug = "line-tables-only"
 [profile.release]
 lto = "thin"
 strip = true
+# Leaves the folders it was built in, and the name of whoever built it, out of the .exe.
+trim-paths = "all"

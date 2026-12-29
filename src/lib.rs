@@ -1,5 +1,6 @@
 pub mod app;
 pub mod autostart;
+pub mod background;
 pub mod chime;
 pub mod detector;
 pub mod fade;

@@ -12,6 +12,8 @@ Closing the window leaves STFU running by the clock. Click its icon there for se
 
 To hear the warning too, tick **Play a sound too**. **Add your own...** takes MP3, WAV, OGG, FLAC, M4A, AAC and MP4 files and uses their first 10 seconds. STFU keeps its own copy, so you can move or delete the original.
 
+To put a picture behind the settings, click **Choose a background picture...**. It takes anything Windows can open, such as JPG, PNG, WebP and iPhone photos. The middle of the picture fills the window, and **Visibility** sets how strongly it shows. Moving pictures stay on their first frame.
+
 Good to know:
 
 - Play in **borderless** or **windowed fullscreen**. Exclusive fullscreen can cover the warning.
@@ -21,7 +23,7 @@ Good to know:
 - STFU updates itself. It looks for a new version on GitHub a few times a day, then restarts when its settings are closed and no warning is showing. Untick **Update automatically** to stop that.
 - The warning is hidden from streams, recordings and screenshots on Windows 10 version 2004 and later.
 
-Settings are kept in `%APPDATA%\STFU\settings.json`, and added sounds in `%APPDATA%\STFU\sounds`.
+Settings are kept in `%APPDATA%\STFU\settings.json`, added sounds in `%APPDATA%\STFU\sounds`, and the background in `%APPDATA%\STFU\background.png`.
 
 ## Building it
 

@@ -1,6 +1,7 @@
 //! The settings window. It runs on its own thread, and exists only while it's open.
 
-use std::path::PathBuf;
+use std::f32::consts::TAU;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -8,8 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Checkbox, Color32, ComboBox, Layout, ProgressBar, RichText,
-    ScrollArea, Sense, Slider, Ui, pos2, style::HandleShape, vec2,
+    self, Align, Button, CentralPanel, Checkbox, Color32, ColorImage, ComboBox, Frame, Layout,
+    ProgressBar, Rect, RichText, ScrollArea, Sense, Shape, Slider, Stroke, TextureFilter,
+    TextureHandle, TextureOptions, Ui, Vec2, layers::ShapeIdx, pos2, style::HandleShape, vec2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetWindowThreadProcessId, IsIconic, MB_ICONERROR, MB_OK, MessageBoxW, SW_RESTORE,
@@ -24,13 +26,15 @@ use crate::monitors::{self, Monitor};
 use crate::settings::{LINGER_SECONDS, Limit, Settings};
 use crate::state::{MicStatus, Shared};
 use crate::update::{self, UpdateStatus};
-use crate::{autostart, chime, icon, mic, sounds};
+use crate::{autostart, background, chime, icon, mic, sounds};
 
 const TITLE: &str = "STFU settings";
 const SIZE: [f32; 2] = [440.0, 660.0];
 const BUILT_IN_SOUND: &str = "Falling notes";
 const SAMPLE_TEXT: &str = "\u{201c}I think we should go around the left side this time. Last round \
     they were waiting for us by the door, so follow me and stay close.\u{201d}";
+
+const OUTLINE: f32 = 1.2;
 
 const GREEN: Color32 = Color32::from_rgb(62, 166, 96);
 const RED: Color32 = Color32::from_rgb(214, 48, 58);
@@ -107,7 +111,7 @@ fn bring_to_front() {
     }
 }
 
-fn show(screen: Screen) -> eframe::Result {
+fn show(mut screen: Screen) -> eframe::Result {
     const ICON: u32 = 64;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -130,6 +134,8 @@ fn show(screen: Screen) -> eframe::Result {
         context
             .egui_ctx
             .all_styles_mut(|style| style.visuals.weak_text_alpha = 0.75);
+        screen.background = background::load(&screen.background_file)
+            .map(|picture| texture(&context.egui_ctx, picture));
         let screen: Box<dyn eframe::App> = Box::new(screen);
         Ok(screen)
     };
@@ -149,17 +155,20 @@ struct Screen {
     monitors_checked: Instant,
     sounds_folder: PathBuf,
     sounds: Vec<String>,
-    /// Set while a file is being picked, and until it has been copied.
-    adding_sound: Option<Receiver<Added>>,
+    adding_sound: Option<Picking<String>>,
     sound_problem: Option<String>,
+    background_file: PathBuf,
+    background: Option<TextureHandle>,
+    adding_background: Option<Picking<ColorImage>>,
+    background_problem: Option<String>,
     autostart: bool,
     autostart_problem: Option<String>,
     calibrating_since: Option<Instant>,
     mic_too_hot: bool,
 }
 
-/// The new sound's name, or `None` if no file was picked.
-type Added = Result<Option<String>, String>;
+/// A file being picked and then copied in. The answer is `None` if no file was picked.
+type Picking<T> = Receiver<Result<Option<T>, String>>;
 
 impl Screen {
     fn new(
@@ -168,9 +177,13 @@ impl Screen {
         updates: Sender<()>,
         notifier: Notifier,
     ) -> Self {
-        let (saved, sounds_folder) = {
+        let (saved, sounds_folder, background_file) = {
             let state = shared.lock();
-            (state.settings.clone(), sounds::folder(&state.file))
+            (
+                state.settings.clone(),
+                sounds::folder(&state.file),
+                background::file(&state.file),
+            )
         };
         Self {
             shared,
@@ -186,6 +199,10 @@ impl Screen {
             sounds_folder,
             adding_sound: None,
             sound_problem: None,
+            background_file,
+            background: None,
+            adding_background: None,
+            background_problem: None,
             autostart: autostart::is_on(),
             autostart_problem: None,
             calibrating_since: None,
@@ -366,7 +383,7 @@ impl Screen {
             }
             match limit {
                 _ if too_loud => {
-                    ui.colored_label(RED, "Too loud");
+                    message(ui, RED, "Too loud");
                 }
                 Some(Limit {
                     limit_db,
@@ -385,7 +402,8 @@ impl Screen {
             }
         });
         if self.mic_too_hot {
-            ui.colored_label(
+            message(
+                ui,
                 AMBER,
                 "Your microphone is turned up so high that shouting barely measures louder \
                  than talking. Turn its volume down, then set the limit again.",
@@ -421,7 +439,8 @@ impl Screen {
                 self.calibrating_since = None;
             }
             if since.elapsed() > Duration::from_secs(5) && progress < 0.1 {
-                ui.colored_label(
+                message(
+                    ui,
                     AMBER,
                     "Can't hear you. Is it muted, or the wrong microphone?",
                 );
@@ -508,22 +527,15 @@ impl Screen {
     }
 
     fn choose_sound(&mut self, ui: &mut Ui, frame: &eframe::Frame, settings: &mut Settings) {
-        match self.adding_sound.as_ref().map(Receiver::try_recv) {
-            None | Some(Err(TryRecvError::Empty)) => {}
-            Some(answer) => {
-                self.adding_sound = None;
-                // No answer at all means the file was too broken to survive reading.
-                match answer.unwrap_or_else(|_| Err(sounds::UNREADABLE.into())) {
-                    Ok(None) => {}
-                    Ok(Some(name)) => {
-                        settings.chime = true;
-                        settings.chime_sound = Some(name);
-                        self.sounds = sounds::list(&self.sounds_folder);
-                        chime::play(settings, &self.sounds_folder);
-                    }
-                    Err(problem) => self.sound_problem = Some(problem),
-                }
+        match picked(&mut self.adding_sound, sounds::UNREADABLE) {
+            None => {}
+            Some(Ok(name)) => {
+                settings.chime = true;
+                settings.chime_sound = Some(name);
+                self.sounds = sounds::list(&self.sounds_folder);
+                chime::play(settings, &self.sounds_folder);
             }
+            Some(Err(problem)) => self.sound_problem = Some(problem),
         }
 
         ui.horizontal(|ui| {
@@ -582,11 +594,10 @@ impl Screen {
             });
         });
         if let Some(problem) = &self.sound_problem {
-            ui.colored_label(RED, problem);
+            message(ui, RED, problem);
         }
     }
 
-    /// Asks for a file without freezing the window meanwhile.
     fn add_sound(&mut self, frame: &eframe::Frame) {
         self.sound_problem = None;
         let dialog = rfd::FileDialog::new()
@@ -594,12 +605,95 @@ impl Screen {
             .add_filter("Sounds", &sounds::EXTENSIONS)
             .set_parent(frame);
         let folder = self.sounds_folder.clone();
-        let (sender, receiver) = mpsc::channel();
-        self.adding_sound = Some(receiver);
-        thread::spawn(move || {
-            let added = dialog.pick_file().map(|file| sounds::add(&folder, &file));
-            let _ = sender.send(added.transpose());
+        self.adding_sound = Some(pick(dialog, move |file| sounds::add(&folder, file)));
+    }
+
+    fn choose_background(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        match picked(&mut self.adding_background, background::UNREADABLE) {
+            None => {}
+            Some(Ok(picture)) => self.background = Some(texture(ui.ctx(), picture)),
+            Some(Err(problem)) => self.background_problem = Some(problem),
+        }
+
+        ui.horizontal(|ui| {
+            let label = match self.background {
+                None => "Choose a background picture...",
+                Some(_) => "Change background...",
+            };
+            let ready = self.adding_background.is_none();
+            if ui
+                .add_enabled(ready, Button::new(label))
+                .on_hover_text("The middle of the picture fills this window.")
+                .clicked()
+            {
+                self.add_background(frame);
+            }
+            if self.background.is_none() {
+                return;
+            }
+            if ui
+                .button("Remove")
+                .on_hover_text("Takes it out of STFU. Your own file stays where it is.")
+                .clicked()
+            {
+                self.background_problem = background::remove(&self.background_file).err();
+                if self.background_problem.is_none() {
+                    self.background = None;
+                }
+            }
+            ui.label("Visibility");
+            ui.spacing_mut().slider_width = 70.0;
+            let mut percent = self.shared.lock().settings.background_visibility * 100.0;
+            let slider = Slider::new(&mut percent, 0.0..=100.0)
+                .step_by(5.0)
+                .fixed_decimals(0)
+                .suffix("%");
+            if ui
+                .add(slider)
+                .on_hover_text("Lower makes the text easier to read.")
+                .changed()
+            {
+                self.shared.lock().settings.background_visibility = percent / 100.0;
+            }
         });
+        if let Some(problem) = &self.background_problem {
+            message(ui, RED, problem);
+        }
+    }
+
+    fn add_background(&mut self, frame: &eframe::Frame) {
+        self.background_problem = None;
+        let dialog = rfd::FileDialog::new()
+            .set_title("Choose a picture")
+            .add_filter("Pictures", &background::EXTENSIONS)
+            .add_filter("All files", &["*"])
+            .set_parent(frame);
+        let kept = self.background_file.clone();
+        self.adding_background = Some(pick(dialog, move |file| background::set(&kept, file)));
+    }
+
+    /// Draws the picture, and makes everything on top of it easier to read.
+    fn paint_background(&self, ui: &mut Ui) {
+        let window = ui.max_rect();
+        ui.painter()
+            .rect_filled(window, 0.0, ui.visuals().panel_fill);
+        let Some(picture) = &self.background else {
+            return;
+        };
+        let part = middle(picture.resolution_vec2(), window.size());
+        let visibility = self.shared.lock().settings.background_visibility;
+        let tint = Color32::WHITE.gamma_multiply(visibility);
+        ui.painter().image(picture.id(), window, part, tint);
+
+        let visuals = ui.visuals_mut();
+        let text = visuals.strong_text_color();
+        visuals.override_text_color = Some(text);
+        visuals.weak_text_alpha = 0.9;
+        let edge = Stroke::new(1.0, text.gamma_multiply(0.3));
+        visuals.widgets.noninteractive.bg_stroke = edge;
+        visuals.widgets.inactive.bg_stroke = edge;
+        // Its bands of plain colour would cover the picture.
+        ui.spacing_mut().scroll.fade.strength = 0.0;
     }
 
     fn choose_autostart(&mut self, ui: &mut Ui) {
@@ -611,7 +705,7 @@ impl Screen {
             self.autostart = autostart::is_on();
         }
         if let Some(problem) = &self.autostart_problem {
-            ui.colored_label(RED, format!("Windows didn't allow that. {problem}"));
+            message(ui, RED, format!("Windows didn't allow that. {problem}"));
         }
     }
 
@@ -644,9 +738,7 @@ impl Screen {
                     ui.label(format!("Version {new} starts when you close this window."))
                 }
                 UpdateStatus::Restarting => ui.weak("Restarting..."),
-                UpdateStatus::Failed(why) => {
-                    ui.colored_label(AMBER, format!("Couldn't update. {why}"))
-                }
+                UpdateStatus::Failed(why) => message(ui, AMBER, format!("Couldn't update. {why}")),
             };
             match status {
                 UpdateStatus::NotChecked | UpdateStatus::UpToDate | UpdateStatus::Failed(_) => {
@@ -667,9 +759,12 @@ impl Screen {
 
 impl eframe::App for Screen {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        CentralPanel::default().show(ui, |ui| {
+        self.paint_background(ui);
+        let clear = Frame::central_panel(ui.style()).fill(Color32::TRANSPARENT);
+        CentralPanel::default().frame(clear).show(ui, |ui| {
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
+                let below_text = ui.painter().add(Shape::Noop);
                 self.status(ui);
 
                 section(ui, "Microphone");
@@ -687,14 +782,22 @@ impl eframe::App for Screen {
                 section(ui, "General");
                 self.choose_autostart(ui);
                 self.choose_updates(ui);
+                self.choose_background(ui, frame);
                 if let Some(problem) = &self.save_problem {
-                    ui.colored_label(RED, format!("Your settings couldn't be saved. {problem}"));
+                    message(
+                        ui,
+                        RED,
+                        format!("Your settings couldn't be saved. {problem}"),
+                    );
                 }
                 ui.add_space(4.0);
                 ui.weak(
                     "Closing this window leaves STFU running by the clock. Right-click its icon \
                      there to pause or quit. Your voice is only measured, never recorded.",
                 );
+                if self.background.is_some() {
+                    outline_text(ui, below_text);
+                }
             });
         });
         if !ui.input(|i| i.pointer.any_down()) {
@@ -713,4 +816,90 @@ fn section(ui: &mut Ui, title: &str) {
     ui.add_space(6.0);
     ui.separator();
     ui.heading(title);
+}
+
+/// Coloured text on a plain backing, so it stands out from any picture behind it.
+fn message(ui: &mut Ui, color: Color32, text: impl Into<String>) -> egui::Response {
+    let backing = ui.visuals().panel_fill;
+    ui.label(RichText::new(text).color(color).background_color(backing))
+}
+
+/// Outlines all the text like subtitles, so it can be read even over a picture at full strength.
+/// The outlines go in at `below`, which must have been drawn before the text.
+fn outline_text(ui: &Ui, below: ShapeIdx) {
+    let color = ui.visuals().panel_fill;
+    let mut outlines = Vec::new();
+    ui.painter().for_each_shape(|drawn| {
+        if let Shape::Text(text) = &drawn.shape {
+            for step in 0..8 {
+                let mut outline = text.clone();
+                outline.pos += Vec2::angled(step as f32 * TAU / 8.0) * OUTLINE;
+                outline.override_text_color = Some(color);
+                outlines.push(Shape::Text(outline));
+            }
+        }
+    });
+    ui.painter().set(below, Shape::Vec(outlines));
+}
+
+/// Asks for a file and does something with it, without freezing the window meanwhile.
+fn pick<T: Send + 'static>(
+    dialog: rfd::FileDialog,
+    add: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Picking<T> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let added = dialog.pick_file().map(|file| add(&file));
+        let _ = sender.send(added.transpose());
+    });
+    receiver
+}
+
+/// What came of picking a file, once it's done.
+fn picked<T>(picking: &mut Option<Picking<T>>, unreadable: &str) -> Option<Result<T, String>> {
+    let answer = match picking.as_ref()?.try_recv() {
+        Err(TryRecvError::Empty) => return None,
+        // No answer at all means the file was too broken to survive reading.
+        Err(TryRecvError::Disconnected) => Err(unreadable.into()),
+        Ok(answer) => answer,
+    };
+    *picking = None;
+    answer.transpose()
+}
+
+fn texture(context: &egui::Context, picture: ColorImage) -> TextureHandle {
+    let smooth = TextureOptions {
+        mipmap_mode: Some(TextureFilter::Linear),
+        ..TextureOptions::LINEAR
+    };
+    context.load_texture("background", picture, smooth)
+}
+
+/// The middle of a picture that fills the window without stretching it out of shape.
+fn middle(picture: Vec2, window: Vec2) -> Rect {
+    let shown = window * (picture / window).min_elem() / picture;
+    Rect::from_center_size(pos2(0.5, 0.5), shown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_fill_the_window_from_their_middle() {
+        let window = vec2(400.0, 600.0);
+        let part = |x, y| middle(vec2(x, y), window);
+        assert_eq!(
+            part(200.0, 300.0),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+        );
+        assert_eq!(
+            part(800.0, 600.0),
+            Rect::from_min_max(pos2(0.25, 0.0), pos2(0.75, 1.0))
+        );
+        assert_eq!(
+            part(400.0, 1200.0),
+            Rect::from_min_max(pos2(0.0, 0.25), pos2(1.0, 0.75))
+        );
+    }
 }

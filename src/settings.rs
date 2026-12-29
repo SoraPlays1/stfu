@@ -26,6 +26,8 @@ pub struct Settings {
     /// From 0 to 1.
     pub chime_volume: f32,
     pub update_automatically: bool,
+    /// How strongly the picture behind the settings shows, from 0 to 1.
+    pub background_visibility: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,6 +54,7 @@ impl Default for Settings {
             chime_sound: None,
             chime_volume: 0.5,
             update_automatically: true,
+            background_visibility: 0.35,
         }
     }
 }
@@ -112,6 +115,7 @@ impl Settings {
             .linger_seconds
             .clamp(*LINGER_SECONDS.start(), *LINGER_SECONDS.end());
         self.chime_volume = self.chime_volume.clamp(0.0, 1.0);
+        self.background_visibility = self.background_visibility.clamp(0.0, 1.0);
         for limit in self.limits.values_mut() {
             *limit = limit.in_range();
         }
@@ -161,6 +165,7 @@ mod tests {
             chime_sound: Some("Air horn".into()),
             chime_volume: 0.8,
             update_automatically: false,
+            background_visibility: 0.6,
             ..Default::default()
         };
         settings.set_limit(Limit {
@@ -208,13 +213,15 @@ mod tests {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(
             &file,
-            r#"{"linger_seconds": -5, "chime_volume": 7, "limits": {"a": {"limit_db": 900}}}"#,
+            r#"{"linger_seconds": -5, "chime_volume": 7, "background_visibility": -1,
+                "limits": {"a": {"limit_db": 900}}}"#,
         )
         .unwrap();
         let settings = Settings::load(&file);
         assert_eq!(settings.linger_seconds, 0.5);
         assert_eq!(settings.limits["a"].limit_db, HIGHEST_LIMIT_DB);
         assert_eq!(settings.chime_volume, 1.0);
+        assert_eq!(settings.background_visibility, 0.0);
         assert!(!settings.chime && settings.update_automatically);
         fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }

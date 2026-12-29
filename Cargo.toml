@@ -1,6 +1,6 @@
 [package]
 name = "stfu"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Tells you when you're being too loud"
 
@@ -21,12 +21,16 @@ windows = { version = "0.62.2", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
